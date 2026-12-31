@@ -7,9 +7,12 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	cu "github.com/keploy/gitstats/common"
 )
 
 // Tests for the keploy/keploy#2601 fix: the stargazers endpoint used to burn
@@ -308,5 +311,102 @@ func TestHandleStargazers_RateLimitReturns429(t *testing.T) {
 	}
 	if !strings.Contains(rr.Body.String(), "rate limit") {
 		t.Errorf("body = %q, want it to mention the rate limit", rr.Body.String())
+	}
+}
+
+func TestFetchStargazers_StopsOnRateLimit(t *testing.T) {
+	// Secondary limit: every user fetch is rate-limited with a short
+	// Retry-After, so doGitHubRequest retries and still gives up with a
+	// *rateLimitError. The loop must stop there instead of putting every
+	// remaining stargazer through the same sleep-and-retry cycle.
+	var mu sync.Mutex
+	var requested []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/repos/o/r":
+			_, _ = w.Write([]byte(`{"stargazers_count":3}`))
+		case strings.HasPrefix(r.URL.Path, "/repos/o/r/stargazers"):
+			_, _ = w.Write([]byte(`[
+				{"user":{"login":"alice","avatar_url":"https://example.com/a.png","html_url":"https://github.com/alice"},"starred_at":"2026-01-02T03:04:05Z"},
+				{"user":{"login":"bob","avatar_url":"https://example.com/b.png","html_url":"https://github.com/bob"},"starred_at":"2026-01-03T03:04:05Z"},
+				{"user":{"login":"carol","avatar_url":"https://example.com/c.png","html_url":"https://github.com/carol"},"starred_at":"2026-01-04T03:04:05Z"}
+			]`))
+		case strings.HasPrefix(r.URL.Path, "/users/"):
+			mu.Lock()
+			requested = append(requested, strings.TrimPrefix(r.URL.Path, "/users/"))
+			mu.Unlock()
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	overrideGitHubAPI(t, srv)
+	stubSleep(t)
+	userCache = newUserDetailsCache(time.Hour)
+
+	_, _, _, err := fetchStargazers("o", "r", "tok", 1)
+	if err == nil {
+		t.Fatal("expected a rate-limit error, got nil")
+	}
+	var rlErr *rateLimitError
+	if !errors.As(err, &rlErr) {
+		t.Fatalf("error = %v (%T), want *rateLimitError", err, err)
+	}
+	if rlErr.RetryAfter != time.Second {
+		t.Errorf("RetryAfter = %s, want 1s from the Retry-After header", rlErr.RetryAfter)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	// Only alice may be attempted (initial try + maxGitHubRetries retries);
+	// bob and carol must never be fetched once the limit is hit.
+	if len(requested) != maxGitHubRetries+1 {
+		t.Fatalf("user fetches = %v, want %d attempts, all for alice", requested, maxGitHubRetries+1)
+	}
+	for _, login := range requested {
+		if login != "alice" {
+			t.Errorf("fetched user %q after the rate limit, want the loop to stop at alice", login)
+		}
+	}
+}
+
+func TestUserDetailsCache_BoundedSize(t *testing.T) {
+	cache := newUserDetailsCache(time.Hour)
+	cache.maxEntries = 3
+
+	for _, name := range []string{"alice", "bob", "carol", "dave", "erin"} {
+		cache.set(name, &cu.User{Login: name})
+	}
+
+	cache.mu.Lock()
+	size := len(cache.entries)
+	cache.mu.Unlock()
+	if size > 3 {
+		t.Errorf("cache holds %d entries, want at most the cap of 3", size)
+	}
+	if user, ok := cache.get("erin"); !ok || user.Login != "erin" {
+		t.Errorf("freshest entry not readable after eviction: user=%+v ok=%v", user, ok)
+	}
+
+	// Expired entries are evicted before live ones: fill a short-TTL cache,
+	// let it expire, then insert one fresh entry and expect only it to stay.
+	short := newUserDetailsCache(time.Millisecond)
+	short.maxEntries = 3
+	for _, name := range []string{"alice", "bob", "carol"} {
+		short.set(name, &cu.User{Login: name})
+	}
+	time.Sleep(5 * time.Millisecond)
+	short.set("dave", &cu.User{Login: "dave"})
+
+	short.mu.Lock()
+	shortSize := len(short.entries)
+	short.mu.Unlock()
+	if shortSize != 1 {
+		t.Errorf("cache holds %d entries after expiry sweep, want 1 (only dave)", shortSize)
+	}
+	if _, ok := short.get("dave"); !ok {
+		t.Errorf("fresh entry dave not readable after expiry sweep")
 	}
 }

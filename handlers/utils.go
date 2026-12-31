@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -36,6 +37,12 @@ const maxRateLimitWait = 60 * time.Second
 // and the same users reappear on every stargazers page load, so caching
 // them is what stops a big repo from burning the token on repeat visits.
 const userDetailsCacheTTL = time.Hour
+
+// userDetailsCacheMaxEntries bounds the profile cache. Expired entries are
+// otherwise only removed when read again, so without a cap a long-running
+// instance paging through many repos would grow the cache without limit.
+// 10k small profiles is far more than a few stargazers pages need.
+const userDetailsCacheMaxEntries = 10000
 
 // githubSleep sleeps between GitHub retries. It is a var so tests can
 // observe (or skip) the backoff instead of waiting it out.
@@ -758,11 +765,14 @@ func doGitHubRequest(client *http.Client, req *http.Request) (*http.Response, er
 // for name and location, so without caching every page load re-spends ~100
 // API calls on users it already saw. Profiles change rarely, so an hour's
 // TTL keeps the page fresh enough while cutting repeat traffic to zero.
+// The entry count is capped (see userDetailsCacheMaxEntries) so the cache
+// cannot grow without bound on a long-running instance.
 // Pure stdlib, no new service: it adds no cost for the operator.
 type userDetailsCache struct {
-	mu      sync.Mutex
-	entries map[string]userDetailsEntry
-	ttl     time.Duration
+	mu         sync.Mutex
+	entries    map[string]userDetailsEntry
+	ttl        time.Duration
+	maxEntries int
 }
 
 type userDetailsEntry struct {
@@ -771,7 +781,11 @@ type userDetailsEntry struct {
 }
 
 func newUserDetailsCache(ttl time.Duration) *userDetailsCache {
-	return &userDetailsCache{entries: make(map[string]userDetailsEntry), ttl: ttl}
+	return &userDetailsCache{
+		entries:    make(map[string]userDetailsEntry),
+		ttl:        ttl,
+		maxEntries: userDetailsCacheMaxEntries,
+	}
 }
 
 func (c *userDetailsCache) get(username string) (*cu.User, bool) {
@@ -788,7 +802,36 @@ func (c *userDetailsCache) get(username string) (*cu.User, bool) {
 func (c *userDetailsCache) set(username string, user *cu.User) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if _, exists := c.entries[username]; !exists && c.maxEntries > 0 && len(c.entries) >= c.maxEntries {
+		c.evictLocked()
+	}
 	c.entries[username] = userDetailsEntry{user: user, expiresAt: time.Now().Add(c.ttl)}
+}
+
+// evictLocked makes room for one new entry when the cache is at its cap:
+// expired entries go first, then the entry closest to expiry (every entry
+// shares the same TTL, so that is the oldest insert). The caller must hold
+// c.mu.
+func (c *userDetailsCache) evictLocked() {
+	now := time.Now()
+	for name, entry := range c.entries {
+		if now.After(entry.expiresAt) {
+			delete(c.entries, name)
+		}
+	}
+	for len(c.entries) >= c.maxEntries {
+		oldest := ""
+		var oldestExpiry time.Time
+		for name, entry := range c.entries {
+			if oldest == "" || entry.expiresAt.Before(oldestExpiry) {
+				oldest, oldestExpiry = name, entry.expiresAt
+			}
+		}
+		if oldest == "" {
+			return
+		}
+		delete(c.entries, oldest)
+	}
 }
 
 // userCache holds fetched GitHub user profiles for the lifetime of the
@@ -854,6 +897,14 @@ func fetchStargazers(owner, repo, token string, page int) ([]cu.Stargazer, bool,
 	for _, sr := range starResponses {
 		user, err := fetchUserDetails(sr.User.Login, token)
 		if err != nil {
+			// A rate limit will not clear by moving to the next user:
+			// every remaining fetch would sleep through its own retries
+			// and hang the request. Stop and report it instead; the
+			// handler turns it into 429 + Retry-After.
+			var rlErr *rateLimitError
+			if errors.As(err, &rlErr) {
+				return nil, false, 0, err
+			}
 			log.Printf("Error fetching details for user %s: %v", sr.User.Login, err)
 			continue
 		}
